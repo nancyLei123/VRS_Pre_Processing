@@ -1,195 +1,386 @@
 #!/usr/bin/env python3
 
 import argparse
-import os
 import json
+from pathlib import Path
+
 import cv2
-import numpy as np
 from tqdm import tqdm
-from projectaria_tools.core import data_provider, calibration
-from projectaria_tools.core.image import InterpolationMethod
 
-# ---------------------------
-# Argument Parsing
-# ---------------------------
-parser = argparse.ArgumentParser(description="Extract and rotate videos from VRS files with optional image corrections.")
-parser.add_argument("--undistort", type=bool, default=True, help="Apply lens undistortion to images.")
-parser.add_argument("--color_correct", type=bool, default=True, help="Apply color correction to images.")
-parser.add_argument("--devignette", type=bool, default=True, help="Apply devignetting to images.")
-parser.add_argument("--debug", type=bool, default=False, help="Debug mode: Process only the smallest VRS file.")
-parser.add_argument("--vrs_file", type=str, default=None, help="Specify a single VRS file to process. If set, only this file will be processed.")
-args = parser.parse_args()
+from projectaria_tools.core import calibration, data_provider
 
-# ---------------------------
-# Configuration
-# ---------------------------
-VRS_ROOT = "./data/VRS/non_patients_vrs/"
-OUTPUT_ROOT = os.path.join(
-    VRS_ROOT,
-    f"extracted_videos/undistort_{args.undistort}_colorcorrect_{args.color_correct}_devignette_{args.devignette}"
-)
-os.makedirs(OUTPUT_ROOT, exist_ok=True)
 
-DEVIGNETTING_MASK_FOLDER = "./projectaria_tools/devignetting_masks"
+ROOT_DIR = Path(__file__).resolve().parents[1]
+DEFAULT_INPUT_DIR = ROOT_DIR / "data" / "VRS"
+DEFAULT_OUTPUT_DIR = ROOT_DIR / "data" / "extracted_videos"
+DEFAULT_MASK_DIR = ROOT_DIR / "projectaria_tools" / "devignetting_masks"
+RGB_LABEL = "camera-rgb"
 
-# ---------------------------
-# Stream ID Resolution Helper
-# ---------------------------
-def get_available_stream_id(provider):
-    possible_labels = ["camera-rgb", "camera-slam-left", "camera-slam-right", "camera-eyetracking"]
-    for label in possible_labels:
-        try:
-            stream_id = provider.get_stream_id_from_label(label)
-            if stream_id is not None:
-                return stream_id
-        except Exception:
-            continue
-    return None
 
-# ---------------------------
-# Processing Function
-# ---------------------------
-def process_image(provider, stream_id, frame_index, undistort, color_correct, devignette):
-    if devignette:
-        provider.set_devignetting_mask_folder_path(DEVIGNETTING_MASK_FOLDER)
-        provider.set_devignetting(True)
-    else:
-        provider.set_devignetting(False)
+def str2bool(value: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    lowered = value.lower()
+    if lowered in {"1", "true", "t", "yes", "y"}:
+        return True
+    if lowered in {"0", "false", "f", "no", "n"}:
+        return False
+    raise argparse.ArgumentTypeError(f"Cannot interpret boolean value: {value}")
 
-    # Only set color correction if not already color corrected
-    if hasattr(provider, "is_color_corrected") and callable(getattr(provider, "is_color_corrected")):
-        already_corrected = provider.is_color_corrected()
-    elif hasattr(provider, "is_color_corrected"):
-        already_corrected = provider.is_color_corrected
-    else:
-        already_corrected = False
-    if not already_corrected:
-        provider.set_color_correction(color_correct)
 
-    image_data = provider.get_image_data_by_index(stream_id, frame_index)[0]
-    image_array = image_data.to_numpy_array()
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Extract RGB MP4 videos and thumbnails from Project Aria VRS files."
+    )
+    parser.add_argument(
+        "--input_dir",
+        type=Path,
+        default=DEFAULT_INPUT_DIR,
+        help="Directory to search recursively for VRS files.",
+    )
+    parser.add_argument(
+        "--output_root",
+        type=Path,
+        default=DEFAULT_OUTPUT_DIR,
+        help="Directory where extracted media will be written.",
+    )
+    parser.add_argument(
+        "--vrs_file",
+        type=str,
+        default="",
+        help="Specific VRS filename or absolute path to process.",
+    )
+    parser.add_argument(
+        "--undistort",
+        type=str2bool,
+        default=True,
+        help="Whether to undistort RGB frames to a linear camera model.",
+    )
+    parser.add_argument(
+        "--color_correct",
+        type=str2bool,
+        default=True,
+        help="Whether to enable Project Aria color correction.",
+    )
+    parser.add_argument(
+        "--devignette",
+        type=str2bool,
+        default=True,
+        help="Whether to enable Project Aria devignetting.",
+    )
+    parser.add_argument(
+        "--output_width",
+        type=int,
+        default=1048,
+        help="Output video width.",
+    )
+    parser.add_argument(
+        "--output_height",
+        type=int,
+        default=1048,
+        help="Output video height.",
+    )
+    parser.add_argument(
+        "--focal_length",
+        type=float,
+        default=300.0,
+        help="Focal length for the linear undistorted camera model.",
+    )
+    parser.add_argument(
+        "--max_frames",
+        type=int,
+        default=0,
+        help="Optional cap on frames written, useful for quick tests.",
+    )
+    parser.add_argument(
+        "--devignetting_mask_dir",
+        type=Path,
+        default=None,
+        help="Optional folder containing old_isp/new_isp devignetting mask .bin files.",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Process only the smallest discovered VRS file.",
+    )
+    return parser.parse_args()
 
-    if undistort:
-        device_calib = provider.get_device_calibration()
-        sensor_label = provider.get_label_from_stream_id(stream_id)
-        src_calib = device_calib.get_camera_calib(sensor_label)
-        # dst_calib = calibration.get_linear_camera_calibration(512, 512, 150, sensor_label)
-        dst_calib = calibration.get_linear_camera_calibration(1048, 1048, 300, sensor_label)
-        # if frame_index == 0:
-        #     debug_dir = "./debug/"
-        #     os.makedirs(debug_dir, exist_ok=True)
-        #     # Save raw before undistortion
-        #     cv2.imwrite(os.path.join(debug_dir, f"frame_raw.png"), image_array)
-        image_array = calibration.distort_by_calibration(image_array, dst_calib, src_calib, InterpolationMethod.BILINEAR)
-        # if frame_index == 0:
-        #     cv2.imwrite(os.path.join(debug_dir, f"frame_undistorted.png"), image_array)
 
-    return image_array
+def discover_vrs_files(input_dir: Path) -> list[Path]:
+    if not input_dir.exists():
+        return []
+    return sorted(path for path in input_dir.rglob("*.vrs") if path.is_file())
 
-# ---------------------------
-# Video Extraction and Saving
-# ---------------------------
-def extract_and_save(provider, vrs_filename, output_dir, undistort, color_correct, devignette):
-    os.makedirs(output_dir, exist_ok=True)
 
-    rgb_stream_id = get_available_stream_id(provider)
-    if rgb_stream_id is None:
-        print(f"No known IMAGE stream found in {vrs_filename}. Skipping.")
-        return
+def resolve_vrs_selection(input_dir: Path, vrs_file: str, debug: bool) -> list[Path]:
+    discovered = discover_vrs_files(input_dir)
+    if vrs_file:
+        explicit = Path(vrs_file).expanduser()
+        if explicit.exists():
+            return [explicit.resolve()]
+        matches = [path for path in discovered if path.name == vrs_file]
+        if not matches:
+            raise FileNotFoundError(
+                f"Could not find '{vrs_file}' in {input_dir} or as an absolute path."
+            )
+        if len(matches) > 1:
+            match_text = "\n".join(str(path) for path in matches)
+            raise RuntimeError(
+                f"Multiple files named '{vrs_file}' were found. Please use an absolute path.\n{match_text}"
+            )
+        return matches
 
-    frame_count = provider.get_num_data(rgb_stream_id)
+    if debug and discovered:
+        return [min(discovered, key=lambda path: path.stat().st_size)]
+    return discovered
 
-    first_frame = process_image(provider, rgb_stream_id, 0, undistort, color_correct, devignette)
-    height, width = first_frame.shape[:2]
-    rotated_size = (height, width)  # 90 deg rotation swaps width and height
-    fps = 30  # Estimated FPS
 
-    video_path = os.path.join(output_dir, f"{os.path.basename(vrs_filename)}.mp4")
-    video_writer = cv2.VideoWriter(video_path, cv2.VideoWriter_fourcc(*'mp4v'), fps, rotated_size, isColor=True)
+def ensure_bgr(frame):
+    if frame.ndim == 2:
+        return cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+    return cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
 
-    thumbnails = []
-    indices = [0, frame_count // 2, frame_count - 1]
 
-    for idx in tqdm(range(frame_count), desc=f"Processing {os.path.basename(vrs_filename)}"):
-        frame_array = process_image(provider, rgb_stream_id, idx, undistort, color_correct, devignette)
+def format_output_dir(
+    vrs_path: Path, input_dir: Path, output_root: Path, flags: str
+) -> Path:
+    relative_parent = Path(".")
+    try:
+        relative_parent = vrs_path.parent.relative_to(input_dir)
+    except ValueError:
+        relative_parent = Path(vrs_path.parent.name)
+    return output_root / relative_parent / flags / vrs_path.name
 
-        # Convert RGB to BGR if needed
-        if len(frame_array.shape) == 2:
-            frame_to_write = cv2.cvtColor(frame_array, cv2.COLOR_GRAY2BGR)
-        else:
-            frame_to_write = cv2.cvtColor(frame_array, cv2.COLOR_RGB2BGR)
 
-        # Rotate 90 degrees clockwise before saving
-        frame_to_write = cv2.rotate(frame_to_write, cv2.ROTATE_90_CLOCKWISE)
-
-        video_writer.write(frame_to_write)
-
-        if idx in indices:
-            thumb_path = os.path.join(output_dir, f"thumbnail_{indices.index(idx) + 1}.png")
-            cv2.imwrite(thumb_path, frame_to_write)
-            thumbnails.append(thumb_path)
-
-    video_writer.release()
-
-    metadata = {
-        "video_path": video_path,
-        "frame_count": frame_count,
-        "fps": fps,
-        "resolution": {"width": rotated_size[0], "height": rotated_size[1]},
-        "thumbnails": thumbnails,
+def write_metadata(
+    metadata_path: Path,
+    *,
+    source_vrs: Path,
+    output_video: Path,
+    thumbnail: Path,
+    fps: float,
+    written_frames: int,
+    source_resolution,
+    output_resolution,
+    undistort: bool,
+    color_correct: bool,
+    devignette: bool,
+) -> None:
+    payload = {
+        "source_vrs": str(source_vrs),
+        "output_video": str(output_video),
+        "thumbnail": str(thumbnail),
+        "fps": float(fps),
+        "written_frames": int(written_frames),
+        "source_resolution": [int(value) for value in source_resolution],
+        "output_resolution": [int(value) for value in output_resolution],
         "undistort": undistort,
         "color_correct": color_correct,
-        "devignette": devignette
+        "devignette": devignette,
     }
-    metadata_path = os.path.join(output_dir, "metadata.json")
-    with open(metadata_path, 'w') as f:
-        json.dump(metadata, f, indent=4)
+    metadata_path.write_text(json.dumps(payload, indent=2))
 
-# ---------------------------
-# File Discovery Helper
-# ---------------------------
-def find_smallest_vrs(root_dir):
-    debug_file = "./data/VRS/useless_vrs/Try.vrs"
-    return debug_file
-    vrs_files = [os.path.join(dp, f) for dp, dn, filenames in os.walk(root_dir) for f in filenames if f.endswith(".vrs")]
+
+def resolve_devignetting_mask_dir(mask_dir: Path | None) -> Path | None:
+    candidates = []
+    if mask_dir is not None:
+        candidates.append(mask_dir.expanduser().resolve())
+    if DEFAULT_MASK_DIR.exists():
+        candidates.append(DEFAULT_MASK_DIR.resolve())
+
+    required_files = [
+        Path("old_isp/rgb_half_devignetting_mask.bin"),
+        Path("old_isp/rgb_full_devignetting_mask.bin"),
+        Path("old_isp/slam_devignetting_mask.bin"),
+    ]
+    for candidate in candidates:
+        if all((candidate / relative).exists() for relative in required_files):
+            return candidate
+    return None
+
+
+def process_vrs_file(vrs_path: Path, args: argparse.Namespace) -> Path:
+    provider = data_provider.create_vrs_data_provider(str(vrs_path))
+    rgb_stream_id = provider.get_stream_id_from_label(RGB_LABEL)
+    if rgb_stream_id is None:
+        raise RuntimeError(f"{vrs_path} does not contain a '{RGB_LABEL}' stream.")
+
+    if args.color_correct:
+        provider.set_color_correction(True)
+
+    devignette_applied = False
+    if args.devignette:
+        resolved_mask_dir = resolve_devignetting_mask_dir(args.devignetting_mask_dir)
+        if resolved_mask_dir is None:
+            print(
+                "Warning: devignetting was requested, but compatible mask binaries were not found. "
+                "Continuing without devignetting."
+            )
+        else:
+            provider.set_devignetting_mask_folder_path(str(resolved_mask_dir))
+            provider.set_devignetting(True)
+            devignette_applied = True
+
+    device_calib = provider.get_device_calibration()
+    src_calib = device_calib.get_camera_calib(RGB_LABEL)
+    src_width, src_height = src_calib.get_image_size()
+    dst_calib = None
+    if args.undistort:
+        dst_calib = calibration.get_linear_camera_calibration(
+            int(args.output_width),
+            int(args.output_height),
+            float(args.focal_length),
+            "camera-rgb-linear",
+            src_calib.get_transform_device_camera(),
+        )
+
+    image_config = provider.get_image_configuration(rgb_stream_id)
+    fps = float(
+        image_config.nominal_rate_hz
+        or provider.get_nominal_rate_hz(rgb_stream_id)
+        or 30.0
+    )
+    total_frames = provider.get_num_data(rgb_stream_id)
+    if args.max_frames > 0:
+        total_frames = min(total_frames, args.max_frames)
+
+    try:
+        preview_image_data, _ = provider.get_image_data_by_index(rgb_stream_id, 0)
+    except RuntimeError as exc:
+        if devignette_applied:
+            print(
+                "Warning: devignetting was enabled, but the configured mask assets failed at runtime. "
+                "Retrying without devignetting."
+            )
+            provider.set_devignetting(False)
+            devignette_applied = False
+            preview_image_data, _ = provider.get_image_data_by_index(rgb_stream_id, 0)
+        else:
+            raise exc
+    if not preview_image_data.is_valid():
+        raise RuntimeError(f"Could not read the first RGB frame from {vrs_path}")
+
+    preview_frame = preview_image_data.to_numpy_array()
+    if args.undistort:
+        preview_frame = calibration.distort_by_calibration(
+            preview_frame, dst_calib, src_calib
+        )
+    elif (
+        preview_frame.shape[1] != args.output_width
+        or preview_frame.shape[0] != args.output_height
+    ):
+        preview_frame = cv2.resize(
+            preview_frame,
+            (args.output_width, args.output_height),
+            interpolation=cv2.INTER_LINEAR,
+        )
+    preview_bgr = ensure_bgr(preview_frame)
+
+    flags = (
+        f"undistort_{args.undistort}_"
+        f"colorcorrect_{args.color_correct}_"
+        f"devignette_{devignette_applied}"
+    )
+    output_dir = format_output_dir(vrs_path, args.input_dir, args.output_root, flags)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    video_path = output_dir / f"{vrs_path.name}.mp4"
+    thumbnail_path = output_dir / f"{vrs_path.name}.png"
+    metadata_path = output_dir / "metadata.json"
+
+    writer = None
+    first_frame_bgr = None
+    written_frames = 0
+
+    progress = tqdm(
+        range(total_frames),
+        desc=f"Extracting {vrs_path.name}",
+        unit="frame",
+    )
+    try:
+        for index in progress:
+            image_data, _ = provider.get_image_data_by_index(rgb_stream_id, index)
+            if not image_data.is_valid():
+                continue
+
+            frame = image_data.to_numpy_array()
+            if args.undistort:
+                frame = calibration.distort_by_calibration(frame, dst_calib, src_calib)
+            elif frame.shape[1] != args.output_width or frame.shape[0] != args.output_height:
+                frame = cv2.resize(
+                    frame,
+                    (args.output_width, args.output_height),
+                    interpolation=cv2.INTER_LINEAR,
+                )
+
+            frame_bgr = ensure_bgr(frame)
+            if first_frame_bgr is None:
+                first_frame_bgr = frame_bgr
+
+            if writer is None:
+                height, width = frame_bgr.shape[:2]
+                writer = cv2.VideoWriter(
+                    str(video_path),
+                    cv2.VideoWriter_fourcc(*"mp4v"),
+                    fps,
+                    (width, height),
+                )
+                if not writer.isOpened():
+                    raise RuntimeError(f"Could not open video writer for {video_path}")
+
+            writer.write(frame_bgr)
+            written_frames += 1
+    finally:
+        if writer is not None:
+            writer.release()
+
+    if written_frames == 0 or first_frame_bgr is None:
+        raise RuntimeError(f"No valid RGB frames were extracted from {vrs_path}")
+
+    cv2.imwrite(str(thumbnail_path), preview_bgr)
+    write_metadata(
+        metadata_path,
+        source_vrs=vrs_path,
+        output_video=video_path,
+        thumbnail=thumbnail_path,
+        fps=fps,
+        written_frames=written_frames,
+        source_resolution=(src_width, src_height),
+        output_resolution=(preview_bgr.shape[1], preview_bgr.shape[0]),
+        undistort=args.undistort,
+        color_correct=args.color_correct,
+        devignette=devignette_applied,
+    )
+    return output_dir
+
+
+def main() -> int:
+    args = parse_args()
+    args.input_dir = args.input_dir.expanduser().resolve()
+    args.output_root = args.output_root.expanduser().resolve()
+
+    vrs_files = resolve_vrs_selection(args.input_dir, args.vrs_file, args.debug)
     if not vrs_files:
-        return None
-    return min(vrs_files, key=lambda x: os.path.getsize(x))
+        print(
+            f"No VRS files found. Put recordings under {args.input_dir} or pass --vrs_file explicitly."
+        )
+        return 1
 
-# ---------------------------
-# Main Execution Logic
-# ---------------------------
-if args.vrs_file is not None:
-    vrs_path = os.path.join(VRS_ROOT, args.vrs_file)
-    if not os.path.isfile(vrs_path):
-        print(f"Specified VRS file does not exist: {vrs_path}")
-    else:
-        provider = data_provider.create_vrs_data_provider(vrs_path)
-        if provider is None:
-            print(f"Skipping invalid VRS: {vrs_path}")
-        else:
-            session_output_dir = os.path.join(OUTPUT_ROOT, os.path.splitext(os.path.basename(vrs_path))[0])
-            extract_and_save(provider, vrs_path, session_output_dir, args.undistort, args.color_correct, args.devignette)
-elif args.debug:
-    smallest_vrs = find_smallest_vrs(VRS_ROOT)
-    if smallest_vrs:
-        print(f"[DEBUG] Processing smallest VRS file: {smallest_vrs}")
-        provider = data_provider.create_vrs_data_provider(smallest_vrs)
-        if provider:
-            session_output_dir = os.path.join(OUTPUT_ROOT, os.path.splitext(os.path.basename(smallest_vrs))[0])
-            extract_and_save(provider, smallest_vrs, session_output_dir, args.undistort, args.color_correct, args.devignette)
-        else:
-            print(f"[DEBUG] Failed to load provider for: {smallest_vrs}")
-    else:
-        print("[DEBUG] No VRS files found.")
-else:
-    for root, _, files in os.walk(VRS_ROOT):
-        for file in files:
-            if file.endswith(".vrs"):
-                vrs_path = os.path.join(root, file)
-                provider = data_provider.create_vrs_data_provider(vrs_path)
-                if provider is None:
-                    print(f"Skipping invalid VRS: {vrs_path}")
-                    continue
-                session_output_dir = os.path.join(OUTPUT_ROOT, os.path.splitext(file)[0])
-                extract_and_save(provider, vrs_path, session_output_dir, args.undistort, args.color_correct, args.devignette)
+    print("Processing the following VRS files:")
+    for path in vrs_files:
+        print(f"  - {path}")
+
+    output_dirs: list[Path] = []
+    for vrs_path in vrs_files:
+        output_dir = process_vrs_file(vrs_path, args)
+        output_dirs.append(output_dir)
+        print(f"Finished {vrs_path.name} -> {output_dir}")
+
+    print("\nAll done. Output folders:")
+    for output_dir in output_dirs:
+        print(f"  - {output_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
